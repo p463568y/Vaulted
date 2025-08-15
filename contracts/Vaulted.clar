@@ -9,10 +9,17 @@
 (define-constant ERR_SHARE_EXPIRED (err u107))
 (define-constant ERR_SHARE_NOT_FOUND (err u108))
 (define-constant ERR_PERMISSION_DENIED (err u109))
+(define-constant ERR_BACKUP_NOT_FOUND (err u110))
+(define-constant ERR_BACKUP_ALREADY_EXISTS (err u111))
+(define-constant ERR_INSUFFICIENT_GUARDIANS (err u112))
+(define-constant ERR_BACKUP_CORRUPTED (err u113))
+(define-constant ERR_RECOVERY_IN_PROGRESS (err u114))
 
 (define-data-var vault-counter uint u0)
 (define-data-var storage-fee uint u1000000)
 (define-data-var emergency-unlock-delay uint u144)
+(define-data-var backup-counter uint u0)
+(define-data-var min-backup-guardians uint u3)
 
 (define-map vaults
   { vault-id: uint }
@@ -73,6 +80,49 @@
 (define-map shared-vault-access
   { vault-id: uint, accessor: principal }
   { last-accessed: uint, total-accesses: uint }
+)
+
+(define-map vault-backups
+  { vault-id: uint, backup-id: uint }
+  {
+    backup-hash: (string-ascii 64),
+    encrypted-backup-data: (string-utf8 2048),
+    created-at: uint,
+    created-by: principal,
+    guardian-fragments: (list 10 { guardian: principal, fragment-hash: (string-ascii 64) }),
+    is-verified: bool,
+    backup-version: uint
+  }
+)
+
+(define-map backup-recovery-requests
+  { vault-id: uint, backup-id: uint }
+  {
+    requester: principal,
+    requested-at: uint,
+    guardian-approvals: (list 10 principal),
+    required-approvals: uint,
+    is-completed: bool
+  }
+)
+
+(define-map guardian-backup-fragments
+  { guardian: principal, vault-id: uint, backup-id: uint }
+  {
+    fragment-data: (string-utf8 1024),
+    fragment-hash: (string-ascii 64),
+    stored-at: uint
+  }
+)
+
+(define-map vault-backup-metadata
+  { vault-id: uint }
+  {
+    backup-ids: (list 20 uint),
+    latest-backup-id: uint,
+    total-backups: uint,
+    last-backup-at: uint
+  }
 )
 
 (define-public (create-vault 
@@ -485,3 +535,242 @@
     false
   )
 )
+
+;; Vault backup and recovery system functions
+(define-public (create-vault-backup 
+  (vault-id uint)
+  (backup-hash (string-ascii 64))
+  (encrypted-backup-data (string-utf8 2048))
+  (guardian-fragments (list 10 { guardian: principal, fragment-hash: (string-ascii 64) })))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get owner vault-data)) ERR_UNAUTHORIZED)
+    (asserts! (>= (len guardian-fragments) (var-get min-backup-guardians)) ERR_INSUFFICIENT_GUARDIANS)
+    
+    (let ((backup-id (+ (var-get backup-counter) u1))
+          (backup-metadata (default-to { backup-ids: (list), latest-backup-id: u0, total-backups: u0, last-backup-at: u0 } 
+                           (map-get? vault-backup-metadata { vault-id: vault-id }))))
+      
+      (asserts! (is-none (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id })) ERR_BACKUP_ALREADY_EXISTS)
+      
+      (map-set vault-backups
+        { vault-id: vault-id, backup-id: backup-id }
+        {
+          backup-hash: backup-hash,
+          encrypted-backup-data: encrypted-backup-data,
+          created-at: stacks-block-height,
+          created-by: tx-sender,
+          guardian-fragments: guardian-fragments,
+          is-verified: false,
+          backup-version: (+ (get total-backups backup-metadata) u1)
+        }
+      )
+      
+      (map-set vault-backup-metadata
+        { vault-id: vault-id }
+        {
+          backup-ids: (unwrap! (as-max-len? (append (get backup-ids backup-metadata) backup-id) u20) ERR_UNAUTHORIZED),
+          latest-backup-id: backup-id,
+          total-backups: (+ (get total-backups backup-metadata) u1),
+          last-backup-at: stacks-block-height
+        }
+      )
+      
+      (var-set backup-counter backup-id)
+      
+      (map-set access-logs
+        { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+        { access-type: "backup-created", success: true }
+      )
+      
+      (ok backup-id)
+    )
+  )
+)
+
+(define-public (store-backup-fragment 
+  (vault-id uint)
+  (backup-id uint)
+  (fragment-data (string-utf8 1024))
+  (fragment-hash (string-ascii 64)))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND))
+        (backup-data (unwrap! (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id }) ERR_BACKUP_NOT_FOUND)))
+    
+    (asserts! (is-some (index-of (get fallback-guardians vault-data) tx-sender)) ERR_UNAUTHORIZED)
+    
+    (map-set guardian-backup-fragments
+      { guardian: tx-sender, vault-id: vault-id, backup-id: backup-id }
+      {
+        fragment-data: fragment-data,
+        fragment-hash: fragment-hash,
+        stored-at: stacks-block-height
+      }
+    )
+    
+    (map-set access-logs
+      { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+      { access-type: "fragment-stored", success: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (request-backup-recovery 
+  (vault-id uint)
+  (backup-id uint))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND))
+        (backup-data (unwrap! (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id }) ERR_BACKUP_NOT_FOUND)))
+    
+    (asserts! (is-eq tx-sender (get owner vault-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-verified backup-data) ERR_BACKUP_CORRUPTED)
+    
+    (asserts! (is-none (map-get? backup-recovery-requests { vault-id: vault-id, backup-id: backup-id })) ERR_RECOVERY_IN_PROGRESS)
+    
+    (map-set backup-recovery-requests
+      { vault-id: vault-id, backup-id: backup-id }
+      {
+        requester: tx-sender,
+        requested-at: stacks-block-height,
+        guardian-approvals: (list),
+        required-approvals: (var-get min-backup-guardians),
+        is-completed: false
+      }
+    )
+    
+    (map-set access-logs
+      { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+      { access-type: "recovery-requested", success: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-backup-recovery 
+  (vault-id uint)
+  (backup-id uint))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND))
+        (recovery-request (unwrap! (map-get? backup-recovery-requests { vault-id: vault-id, backup-id: backup-id }) ERR_NOT_FOUND)))
+    
+    (asserts! (is-some (index-of (get fallback-guardians vault-data) tx-sender)) ERR_UNAUTHORIZED)
+    (asserts! (not (get is-completed recovery-request)) ERR_RECOVERY_IN_PROGRESS)
+    (asserts! (is-none (index-of (get guardian-approvals recovery-request) tx-sender)) ERR_ALREADY_EXISTS)
+    
+    (let ((updated-approvals (unwrap! (as-max-len? (append (get guardian-approvals recovery-request) tx-sender) u10) ERR_UNAUTHORIZED)))
+      (map-set backup-recovery-requests
+        { vault-id: vault-id, backup-id: backup-id }
+        (merge recovery-request { guardian-approvals: updated-approvals })
+      )
+      
+      (map-set access-logs
+        { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+        { access-type: "recovery-approved", success: true }
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (execute-backup-recovery 
+  (vault-id uint)
+  (backup-id uint))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND))
+        (backup-data (unwrap! (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id }) ERR_BACKUP_NOT_FOUND))
+        (recovery-request (unwrap! (map-get? backup-recovery-requests { vault-id: vault-id, backup-id: backup-id }) ERR_NOT_FOUND)))
+    
+    (asserts! (is-eq tx-sender (get owner vault-data)) ERR_UNAUTHORIZED)
+    (asserts! (>= (len (get guardian-approvals recovery-request)) (get required-approvals recovery-request)) ERR_INSUFFICIENT_GUARDIANS)
+    (asserts! (not (get is-completed recovery-request)) ERR_RECOVERY_IN_PROGRESS)
+    
+    (map-set vaults
+      { vault-id: vault-id }
+      (merge vault-data {
+        encrypted-content: (get encrypted-backup-data backup-data),
+        last-accessed: stacks-block-height
+      })
+    )
+    
+    (map-set backup-recovery-requests
+      { vault-id: vault-id, backup-id: backup-id }
+      (merge recovery-request { is-completed: true })
+    )
+    
+    (map-set access-logs
+      { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+      { access-type: "recovery-executed", success: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (verify-backup 
+  (vault-id uint)
+  (backup-id uint)
+  (expected-hash (string-ascii 64)))
+  (let ((vault-data (unwrap! (map-get? vaults { vault-id: vault-id }) ERR_NOT_FOUND))
+        (backup-data (unwrap! (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id }) ERR_BACKUP_NOT_FOUND)))
+    
+    (asserts! (is-some (index-of (get fallback-guardians vault-data) tx-sender)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq expected-hash (get backup-hash backup-data)) ERR_BACKUP_CORRUPTED)
+    
+    (map-set vault-backups
+      { vault-id: vault-id, backup-id: backup-id }
+      (merge backup-data { is-verified: true })
+    )
+    
+    (map-set access-logs
+      { vault-id: vault-id, accessor: tx-sender, timestamp: stacks-block-height }
+      { access-type: "backup-verified", success: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (set-min-backup-guardians (new-min uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set min-backup-guardians new-min)
+    (ok true)
+  )
+)
+
+;; Read-only functions for backup system
+(define-read-only (get-vault-backup (vault-id uint) (backup-id uint))
+  (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id })
+)
+
+(define-read-only (get-vault-backup-metadata (vault-id uint))
+  (map-get? vault-backup-metadata { vault-id: vault-id })
+)
+
+(define-read-only (get-backup-recovery-request (vault-id uint) (backup-id uint))
+  (map-get? backup-recovery-requests { vault-id: vault-id, backup-id: backup-id })
+)
+
+(define-read-only (get-guardian-backup-fragment (guardian principal) (vault-id uint) (backup-id uint))
+  (map-get? guardian-backup-fragments { guardian: guardian, vault-id: vault-id, backup-id: backup-id })
+)
+
+(define-read-only (get-backup-counter)
+  (var-get backup-counter)
+)
+
+(define-read-only (get-min-backup-guardians)
+  (var-get min-backup-guardians)
+)
+
+(define-read-only (is-backup-verified (vault-id uint) (backup-id uint))
+  (match (map-get? vault-backups { vault-id: vault-id, backup-id: backup-id })
+    some-backup (get is-verified some-backup)
+    false
+  )
+)
+
+;; Private helper functions for backup system
+(define-private (validate-guardian-fragments (guardians (list 10 { guardian: principal, fragment-hash: (string-ascii 64) })) (vault-guardians (list 5 principal)))
+  (>= (len guardians) (var-get min-backup-guardians))
+)
+
