@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Vaulted.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.VaultMonitor]
+path = 'contracts/VaultMonitor.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
